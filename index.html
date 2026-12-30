@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gästebuch</title>
+<style>
+  :root { color-scheme: light dark; --bg: #eef2ee; --fg: #17241d; --soft: #55665c; --line: #b9c6bd; --field: #fff; --accent: #17603f; --on-accent: #fff; --error: #a32020; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111a15; --fg: #e4ece6; --soft: #9bada1; --line: #35463b; --field: #18231d; --accent: #7fd0a4; --on-accent: #0d1f15; --error: #ff9c92; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 1rem/1.55 system-ui, sans-serif; }
+  main { max-width: 36rem; margin: 0 auto; padding: 3rem 1.25rem; }
+  h1 { margin: 0 0 .25rem; font: 600 2.5rem/1.15 Georgia, serif; }
+  .intro { margin: 0 0 2rem; color: var(--soft); }
+  label { display: block; margin-bottom: 1rem; font-weight: 600; }
+  input, textarea { display: block; width: 100%; margin-top: .3rem; padding: .65rem .75rem; border: 1px solid var(--line); border-radius: 6px; background: var(--field); color: inherit; font: inherit; }
+  textarea { min-height: 6rem; resize: vertical; }
+  button { padding: .65rem 1.25rem; border: 0; border-radius: 6px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { min-height: 1.55em; margin: .75rem 0 1.5rem; color: var(--soft); }
+  #status.error { color: var(--error); }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { padding: 1.1rem 0; border-top: 1px solid var(--line); }
+  li p { margin: .25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  time { margin-left: .5rem; color: var(--soft); font-size: .875rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Gästebuch</h1>
+  <p class="intro">Einträge sind für alle sichtbar.</p>
+  <form id="form">
+    <label>Name <input name="name" maxlength="40" required autocomplete="nickname"></label>
+    <label>Nachricht <textarea name="message" maxlength="500" required></textarea></label>
+    <button>Eintragen</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ul id="entries"></ul>
+</main>
+<script>
+  // Der Publishable Key darf öffentlich sein: Row Level Security regelt den Zugriff.
+  const API = "https://jeuayhgrjvreqoorflry.supabase.co/rest/v1/guestbook";
+  const KEY = "sb_publishable_oox13p06Bgqw3DgmjY4TAw_9AFJYXw4";
+
+  const form = document.getElementById("form");
+  const statusEl = document.getElementById("status");
+  const list = document.getElementById("entries");
+  const button = form.querySelector("button");
+  const dateFormat = new Intl.DateTimeFormat("de-DE", { dateStyle: "medium", timeStyle: "short" });
+
+  function setStatus(text, isError = false) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle("error", isError);
+  }
+
+  async function request(url, options = {}) {
+    const res = await fetch(url, { ...options, headers: { apikey: KEY, ...options.headers } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    return res;
+  }
+
+  async function load() {
+    const res = await request(`${API}?select=id,name,message,created_at&order=id.desc&limit=50`);
+    const rows = await res.json();
+    // textContent statt innerHTML, damit Einträge kein HTML einschleusen können.
+    list.replaceChildren(...rows.map(row => {
+      const item = document.createElement("li");
+      const name = document.createElement("strong");
+      const time = document.createElement("time");
+      const message = document.createElement("p");
+      name.textContent = row.name;
+      time.dateTime = row.created_at;
+      time.textContent = dateFormat.format(new Date(row.created_at));
+      message.textContent = row.message;
+      item.append(name, time, message);
+      return item;
+    }));
+    return rows.length;
+  }
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const name = form.elements.name.value.trim();
+    const message = form.elements.message.value.trim();
+    if (!name || !message) return setStatus("Bitte Name und Nachricht ausfüllen.", true);
+
+    button.disabled = true;
+    setStatus("Wird gespeichert …");
+    try {
+      await request(API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
+        body: JSON.stringify({ name, message }),
+      });
+    } catch (error) {
+      console.error(error);
+      setStatus("Der Eintrag wurde nicht gespeichert. Bitte versuche es noch einmal.", true);
+      button.disabled = false;
+      return;
+    }
+    form.reset();
+    button.disabled = false;
+    try {
+      await load();
+      setStatus("Dein Eintrag ist gespeichert.");
+    } catch (error) {
+      console.error(error);
+      setStatus("Dein Eintrag ist gespeichert. Lade die Seite neu, um ihn zu sehen.");
+    }
+  });
+
+  setStatus("Einträge werden geladen …");
+  load()
+    .then(count => setStatus(count ? "" : "Noch keine Einträge. Schreib den ersten!"))
+    .catch(error => {
+      console.error(error);
+      setStatus("Die Einträge konnten nicht geladen werden. Lade die Seite neu.", true);
+    });
+</script>
+</body>
+</html>
