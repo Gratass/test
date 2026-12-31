@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kick &amp; Run</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #1b1626; color: #f3ecf5; font: 1rem/1.5 system-ui, sans-serif; }
+  main { max-width: 56rem; margin: 0 auto; padding: 1.25rem; }
+  a { color: #ffb37a; }
+  h1 { margin: .5rem 0 .25rem; font: 600 2rem/1.15 Georgia, serif; }
+  p { margin: 0 0 1rem; color: #b9aec4; }
+  .hud { display: flex; justify-content: space-between; margin-bottom: .5rem; font-variant-numeric: tabular-nums; }
+  .stage { position: relative; }
+  canvas { display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 8px; touch-action: none; }
+  #overlay { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; padding: 1rem; border-radius: 8px; background: rgb(27 22 38 / .6); text-align: center; }
+  #overlay[hidden] { display: none; }
+  #result { margin: 0; color: #fff; font-size: 1.25rem; }
+  button { padding: .7rem 1.5rem; border: 0; border-radius: 6px; background: #ff9a5c; color: #2a1408; font: inherit; font-weight: 600; cursor: pointer; }
+  .controls { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin-top: .75rem; }
+  .controls button { min-height: 5rem; background: #3a3050; color: #f3ecf5; font-size: 1.125rem; touch-action: none; user-select: none; -webkit-user-select: none; }
+  @media (hover: hover) and (pointer: fine) { .controls { display: none; } }
+  :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <a href="./">Zum Gästebuch</a>
+  <h1>Kick &amp; Run</h1>
+  <p>Spring über Kisten und kick die Gegner weg. Weggekickte Gegner reißen andere mit. Springen: Leertaste, W oder ↑. Kicken: J, D oder →.</p>
+  <div class="hud"><span id="score"></span><span id="best"></span></div>
+  <div class="stage">
+    <canvas id="game" width="1200" height="675" aria-label="Spielfeld"></canvas>
+    <div id="overlay"><p id="result" role="status">Bereit?</p><button id="start">Los!</button></div>
+  </div>
+  <div class="controls"><button id="jump">Springen</button><button id="kick">Kicken</button></div>
+</main>
+<script>
+  const W = 800, H = 450, GROUND = 370, STEP = 1 / 120;
+  const PLAYER_SCREEN_X = 180, GRAVITY = 2100, JUMP = 760;
+  const KICK_ACTIVE = .22, KICK_COOLDOWN = .42, COMBO_TIME = 2.5;
+  const BEST_KEY = "kickrun-rekord";
+  const $ = id => document.getElementById(id);
+  const canvas = $("game"), ctx = canvas.getContext("2d");
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  const random = (min, max) => min + Math.random() * (max - min);
+
+  // localStorage kann gesperrt sein, z. B. im privaten Modus.
+  let best = 0;
+  try { best = Number(localStorage.getItem(BEST_KEY)) || 0; } catch {}
+
+  // --- Skelett: dieselben Punkte für Animation und Ragdoll ---
+  const HEAD = 0, NECK = 1, HIP = 2, FOOT_A = 8, FOOT_B = 10;
+  const BONES = [[1, 0, 13], [1, 2, 28], [1, 3, 15], [3, 4, 15], [1, 5, 15], [5, 6, 15], [2, 7, 22], [7, 8, 22], [2, 9, 22], [9, 10, 22]];
+
+  // Winkel: 0 zeigt nach unten, positiv nach vorn. dir: 1 = rechts, -1 = links.
+  function pose(x, y, dir, a) {
+    const p = [];
+    const from = (i, angle, length) => ({ x: p[i].x + Math.sin(angle) * length * dir, y: p[i].y + Math.cos(angle) * length });
+    p[HIP] = { x, y: y - 44 };
+    p[NECK] = from(HIP, Math.PI - a.lean, 28);
+    p[HEAD] = from(NECK, Math.PI - a.lean, 13);
+    [a.armA, a.armB, a.legA, a.legB].forEach(([upper, lower], i) => {
+      const joint = 3 + i * 2, long = i < 2 ? 15 : 22;
+      p[joint] = from(i < 2 ? NECK : HIP, upper, long);
+      p[joint + 1] = from(joint, lower, long);
+    });
+    if (a.grounded) {
+      const shift = y - Math.max(p[FOOT_A].y, p[FOOT_B].y);
+      for (const point of p) point.y += shift;
+    }
+    return p;
+  }
+  function runAngles(phase, stride) {
+    const leg = t => { const thigh = Math.sin(t) * stride + .15; return [thigh, thigh - .25 - Math.max(0, Math.cos(t)) * 1.3 * stride]; };
+    const arm = t => { const upper = Math.sin(t) * stride; return [upper, upper + 1.3]; };
+    return { lean: .2 * stride, legA: leg(phase), legB: leg(phase + Math.PI), armA: arm(phase + Math.PI), armB: arm(phase), grounded: true };
+  }
+  function playerPose(s) {
+    const p = s.player;
+    if (p.kick > KICK_COOLDOWN - KICK_ACTIVE) {
+      return pose(p.x, p.y, 1, { lean: -.45, legA: [1.6, 1.6], legB: [-.2, -1], armA: [-.9, .2], armB: [.7, 1.9], grounded: p.grounded });
+    }
+    if (!p.grounded) return pose(p.x, p.y, 1, { lean: .15, legA: [1.2, -.3], legB: [-.3, -1.3], armA: [2, 2.4], armB: [-1.2, -.6] });
+    return pose(p.x, p.y, 1, runAngles(p.x / 26, .95));
+  }
+  const enemyPose = e => pose(e.x, e.y, -1, { ...runAngles(e.x / 14, e.walk ? .5 : .1), armA: [1.3, 2.3], armB: [1, 2.2] });
+
+  // --- Ragdoll (Verlet-Integration) ---
+  function makeRagdoll(points, vx, vy, color) {
+    const spin = random(-1, 1) * 5;
+    return {
+      color, points: points.map(p => {
+        const pvx = vx + (points[HIP].y - p.y) * spin + random(-60, 60), pvy = vy + (p.x - points[HIP].x) * spin + random(-60, 60);
+        return { x: p.x, y: p.y, px: p.x - pvx * STEP, py: p.y - pvy * STEP };
+      }),
+    };
+  }
+  const ragdollSpeed = r => (r.points[HIP].x - r.points[HIP].px) / STEP;
+
+  function pull(a, b, length, onlyIfShorter) {
+    const dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy) || .001;
+    if (onlyIfShorter && distance >= length) return;
+    const k = (distance - length) / distance / 2;
+    a.x += dx * k; a.y += dy * k; b.x -= dx * k; b.y -= dy * k;
+  }
+  function stepRagdoll(r, boxes) {
+    for (const p of r.points) {
+      const vx = p.x - p.px, vy = p.y - p.py;
+      p.px = p.x; p.py = p.y;
+      p.x += vx * .999; p.y += vy * .999 + GRAVITY * .8 * STEP * STEP;
+    }
+    for (let i = 0; i < 5; i++) {
+      for (const [a, b, length] of BONES) pull(r.points[a], r.points[b], length);
+      pull(r.points[HEAD], r.points[HIP], 36, true); // Hals knickt nicht komplett um
+    }
+    for (const p of r.points) {
+      for (const box of boxes) {
+        if (p.x <= box.x || p.x >= box.x + box.w || p.y <= GROUND - box.h) continue;
+        const left = p.x - box.x, right = box.x + box.w - p.x, top = p.y - (GROUND - box.h);
+        if (top <= left && top <= right) land(p, GROUND - box.h);
+        else { const vx = p.x - p.px; p.x += left < right ? -left : right; p.px = p.x + vx * .3; }
+      }
+      if (p.y > GROUND) land(p, GROUND);
+    }
+  }
+  function land(p, y) {
+    const vx = p.x - p.px, vy = p.y - p.py;
+    p.y = y; p.px = p.x - vx * .93; p.py = y + Math.max(0, vy) * .35;
+  }
+
+  // --- Spiel ---
+  function newState() {
+    return {
+      player: { x: 0, y: GROUND, vy: 0, grounded: true, air: 0, buffer: 0, kick: 0 },
+      camera: -PLAYER_SCREEN_X, speed: 300, time: 0, boxes: [], enemies: [], ragdolls: [], popups: [],
+      nextSpawn: 700, kicks: 0, points: 0, combo: 0, comboTime: 0, slow: 0, shake: 0, body: null, deadFor: 0,
+    };
+  }
+  let state = newState(), running = false, lastFrame = 0, rest = 0;
+  const score = s => Math.floor(s.player.x / 40) + s.points;
+
+  function spawn(s) {
+    const x = s.nextSpawn, roll = Math.random(), hard = s.time > 12;
+    const box = () => { const b = { x, w: random(32, 58), h: random(32, 58) }; s.boxes.push(b); return b; };
+    const enemy = (ex, y, walk) => s.enemies.push({ x: ex, y, walk });
+    let length = 0;
+    if (roll < .36) box();
+    else if (roll < .72 || !hard) enemy(x, GROUND, true);
+    else if (roll < .88) { enemy(x, GROUND, true); enemy(x + 95, GROUND, true); enemy(x + 190, GROUND, true); length = 190; }
+    else { const b = box(); enemy(b.x + b.w / 2, GROUND - b.h, false); }
+    s.nextSpawn = x + length + s.speed * random(.95, 1.6);
+  }
+
+  function knockOut(s, enemy, vx, vy) {
+    enemy.gone = true;
+    s.combo = s.comboTime > 0 ? s.combo + 1 : 1;
+    s.comboTime = COMBO_TIME; s.kicks++;
+    const points = 10 * s.combo;
+    s.points += points;
+    s.popups.push({ x: enemy.x, y: enemy.y - 100, age: 0, text: `+${points}` + (s.combo > 1 ? `  ×${s.combo}` : "") });
+    s.ragdolls.push(makeRagdoll(enemyPose(enemy), vx, vy, "#c9b6e8"));
+  }
+  function die(s, vx, vy) {
+    s.body = makeRagdoll(playerPose(s), vx, vy, "#ff9a5c");
+    s.shake = 1; s.slow = .25;
+  }
+
+  function step(s) {
+    const p = s.player;
+    s.time += STEP;
+    s.comboTime = Math.max(0, s.comboTime - STEP);
+    s.shake = Math.max(0, s.shake - STEP * 4);
+
+    if (s.body) s.deadFor += STEP;
+    else {
+      s.speed = Math.min(620, 300 + s.time * 4);
+      const oldX = p.x, oldY = p.y;
+      p.x += s.speed * STEP;
+      p.kick = Math.max(0, p.kick - STEP);
+      p.buffer = Math.max(0, p.buffer - STEP);
+      p.air = p.grounded ? 0 : p.air + STEP;
+      if (p.buffer && p.air < .08 && p.vy >= 0) { p.vy = -JUMP; p.buffer = 0; p.grounded = false; p.air = 1; }
+      p.vy += GRAVITY * STEP;
+      p.y += p.vy * STEP;
+
+      let floor = GROUND;
+      for (const box of s.boxes) {
+        if (p.x + 10 < box.x || p.x - 10 > box.x + box.w) continue;
+        const top = GROUND - box.h;
+        if (oldY <= top + 8) floor = Math.min(floor, top);
+        else if (oldX < box.x + box.w) { die(s, s.speed * .7, -420); break; }
+      }
+      p.grounded = p.y >= floor;
+      if (p.grounded) { p.y = floor; p.vy = 0; }
+    }
+
+    for (const e of s.enemies) if (e.walk) e.x -= 40 * STEP;
+    if (!s.body) {
+      const kicking = p.kick > KICK_COOLDOWN - KICK_ACTIVE;
+      for (const e of s.enemies) {
+        const dx = e.x - p.x;
+        if (Math.abs(e.y - p.y) > 78) continue;
+        if (kicking && dx > -15 && dx < 68) {
+          knockOut(s, e, s.speed + random(420, 620), random(-620, -330));
+          s.slow = .09; s.shake = .6;
+        } else if (Math.abs(dx) < 20) { die(s, -160, -480); break; }
+      }
+    }
+    for (const r of s.ragdolls) {
+      stepRagdoll(r, s.boxes);
+      const hip = r.points[HIP], speed = ragdollSpeed(r);
+      if (speed < 220) continue;
+      for (const e of s.enemies) {
+        if (!e.gone && Math.abs(e.x - hip.x) < 28 && Math.abs(e.y - 45 - hip.y) < 60) knockOut(s, e, speed * .85, random(-520, -260));
+      }
+    }
+    if (s.body) stepRagdoll(s.body, s.boxes);
+    for (const popup of s.popups) popup.age += STEP;
+
+    const target = (s.body ? s.body.points[HIP].x : p.x) - PLAYER_SCREEN_X;
+    s.camera = s.body ? s.camera + (target - s.camera) * STEP * 3 : target;
+    while (s.nextSpawn < s.camera + W + 250) spawn(s);
+    const visible = x => x > s.camera - 150;
+    s.boxes = s.boxes.filter(b => visible(b.x + b.w));
+    s.enemies = s.enemies.filter(e => !e.gone && visible(e.x));
+    s.ragdolls = s.ragdolls.filter(r => visible(r.points[HIP].x));
+    s.popups = s.popups.filter(popup => popup.age < .9);
+  }
+
+  // --- Zeichnen ---
+  function figure(points, color, back) {
+    ctx.lineCap = ctx.lineJoin = "round";
+    const limb = (ids, width, style) => {
+      ctx.strokeStyle = style; ctx.lineWidth = width; ctx.beginPath();
+      ids.forEach((id, i) => ctx[i ? "lineTo" : "moveTo"](points[id].x, points[id].y));
+      ctx.stroke();
+    };
+    limb([1, 5, 6], 6, back); limb([2, 9, 10], 8, back);
+    limb([1, 2], 13, color); limb([2, 7, 8], 8, color); limb([1, 3, 4], 6, color);
+    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(points[HEAD].x, points[HEAD].y, 9, 0, 7); ctx.fill();
+  }
+  function skyline(camera, factor, color, base, seed) {
+    ctx.fillStyle = color;
+    const width = 90, offset = camera * factor, first = Math.floor(offset / width);
+    for (let i = first; i <= first + W / width + 1; i++) {
+      const height = base + Math.abs(Math.sin(i * seed)) * 90;
+      ctx.fillRect(i * width - offset, GROUND - height, width + 1, height);
+    }
+  }
+  function draw() {
+    const s = state;
+    const scale = canvas.width / W;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    const sky = ctx.createLinearGradient(0, 0, 0, GROUND);
+    sky.addColorStop(0, "#2b2145"); sky.addColorStop(1, "#c4627a");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ffc48a"; ctx.beginPath(); ctx.arc(610, 235, 48, 0, 7); ctx.fill();
+    skyline(s.camera, .15, "#7a4168", 60, 12.9);
+    skyline(s.camera, .4, "#4d2f57", 15, 7.3);
+    ctx.fillStyle = "#1f182c"; ctx.fillRect(0, GROUND, W, H - GROUND);
+
+    const shake = calm.matches ? 0 : s.shake * 7;
+    ctx.translate(-s.camera + random(-shake, shake), random(-shake, shake));
+    ctx.fillStyle = "#3a3050";
+    for (let x = Math.floor(s.camera / 120) * 120; x < s.camera + W + 20; x += 120) ctx.fillRect(x, GROUND + 26, 60, 4);
+    for (const b of s.boxes) {
+      const y = GROUND - b.h;
+      ctx.fillStyle = "#d9a066"; ctx.fillRect(b.x, y, b.w, b.h);
+      ctx.strokeStyle = "#7d4f2b"; ctx.lineWidth = 4;
+      ctx.strokeRect(b.x + 2, y + 2, b.w - 4, b.h - 4);
+      ctx.beginPath(); ctx.moveTo(b.x + 4, y + 4); ctx.lineTo(b.x + b.w - 4, GROUND - 4); ctx.stroke();
+    }
+    for (const r of s.ragdolls) figure(r.points, r.color, "#8f7bb5");
+    for (const e of s.enemies) figure(enemyPose(e), "#f1e9ff", "#a593c9");
+    figure(s.body ? s.body.points : playerPose(s), "#ff9a5c", "#b8592a");
+    ctx.textAlign = "center"; ctx.font = "700 22px system-ui, sans-serif";
+    for (const popup of s.popups) {
+      ctx.globalAlpha = Math.min(1, (.9 - popup.age) * 3);
+      ctx.fillStyle = "#fff"; ctx.fillText(popup.text, popup.x, popup.y - popup.age * 40);
+    }
+    ctx.globalAlpha = 1;
+    $("score").textContent = `Punkte: ${score(s)}`;
+    $("best").textContent = `Rekord: ${best}`;
+  }
+
+  function frame(now) {
+    if (!running) return;
+    const elapsed = Math.min((now - lastFrame) / 1000, .05);
+    lastFrame = now;
+    rest += elapsed * (state.slow > 0 ? .25 : 1); // kurze Zeitlupe bei Treffern
+    state.slow = Math.max(0, state.slow - elapsed);
+    while (rest >= STEP) { step(state); rest -= STEP; }
+    draw();
+    if (state.deadFor > 1 && $("overlay").hidden) showResult();
+    if (state.deadFor > 5) { running = false; return; }
+    requestAnimationFrame(frame);
+  }
+  function start() {
+    state = newState(); rest = 0;
+    $("overlay").hidden = true;
+    $("start").blur();
+    lastFrame = performance.now();
+    if (!running) { running = true; requestAnimationFrame(frame); }
+  }
+  function showResult() {
+    const total = score(state), record = total > best;
+    if (record) { best = total; try { localStorage.setItem(BEST_KEY, best); } catch {} }
+    $("result").textContent = `${total} Punkte, ${state.kicks} Gegner erledigt.` + (record ? " Neuer Rekord!" : "");
+    $("start").textContent = "Nochmal";
+    $("overlay").hidden = false;
+    $("start").focus({ preventScroll: true });
+  }
+
+  // --- Steuerung ---
+  const jump = () => { state.player.buffer = .12; };
+  const endJump = () => { const p = state.player; if (!state.body && p.vy < -300) p.vy = -300; };
+  const kick = () => { if (!state.body && !state.player.kick) state.player.kick = KICK_COOLDOWN; };
+  const JUMP_KEYS = ["Space", "ArrowUp", "KeyW"], KICK_KEYS = ["KeyJ", "KeyD", "ArrowRight"];
+  addEventListener("keydown", event => {
+    if (!running || !$("overlay").hidden || event.ctrlKey || event.metaKey || event.altKey) return;
+    const isJump = JUMP_KEYS.includes(event.code);
+    if (!isJump && !KICK_KEYS.includes(event.code)) return;
+    event.preventDefault();
+    if (!event.repeat) (isJump ? jump : kick)();
+  });
+  addEventListener("keyup", event => { if (JUMP_KEYS.includes(event.code)) endJump(); });
+  // Auf dem Spielfeld: links tippen springt, rechts tippen kickt.
+  const isLeft = event => event.offsetX < canvas.clientWidth / 2;
+  canvas.addEventListener("pointerdown", event => (isLeft(event) ? jump : kick)());
+  canvas.addEventListener("pointerup", event => { if (isLeft(event)) endJump(); });
+  $("jump").addEventListener("pointerdown", jump);
+  for (const type of ["pointerup", "pointercancel"]) $("jump").addEventListener(type, endJump);
+  $("kick").addEventListener("pointerdown", kick);
+  $("start").addEventListener("click", start);
+  draw();
+</script>
+</body>
+</html>
