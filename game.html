@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raus aus dem Feuer!</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111a15; color: #e4ece6; font: 1rem/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.25rem; }
+  a { color: #7fd0a4; }
+  h1 { margin: .5rem 0 .25rem; font: 600 2rem/1.15 Georgia, serif; }
+  p { margin: 0 0 1rem; color: #9bada1; }
+  .hud { display: flex; justify-content: space-between; margin-bottom: .5rem; font-variant-numeric: tabular-nums; }
+  .stage { position: relative; }
+  canvas { display: block; width: 100%; aspect-ratio: 1; border: 1px solid #35463b; border-radius: 8px; touch-action: none; }
+  #overlay { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; padding: 1rem; border-radius: 8px; background: rgb(17 26 21 / .8); text-align: center; }
+  #overlay[hidden] { display: none; }
+  #result { margin: 0; color: #e4ece6; font-size: 1.25rem; }
+  button { padding: .7rem 1.5rem; border: 0; border-radius: 6px; background: #7fd0a4; color: #0d1f15; font: inherit; font-weight: 600; cursor: pointer; }
+  :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <a href="./">Zum Gästebuch</a>
+  <h1>Raus aus dem Feuer!</h1>
+  <p>Lauf aus den Kreisen, bevor sie explodieren. Grüne Punkte heilen dich. Steuerung: Pfeiltasten, WASD oder Finger/Maus gedrückt halten.</p>
+  <div class="hud"><span id="hp"></span><span id="time"></span><span id="best"></span></div>
+  <div class="stage">
+    <canvas id="game" width="600" height="600" aria-label="Spielfeld"></canvas>
+    <div id="overlay"><p id="result" role="status">Der Boss wartet.</p><button id="start">Pull!</button></div>
+  </div>
+</main>
+<script>
+  const SIZE = 600, MAX_HP = 3, SPEED = 230, RADIUS = 13;
+  const BEST_KEY = "feuer-bestzeit";
+  const $ = id => document.getElementById(id);
+  const canvas = $("game"), ctx = canvas.getContext("2d");
+  const DIRECTIONS = {
+    ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0],
+    ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1],
+  };
+  const keys = new Set();
+  let pointer = null, running = false, lastFrame = 0, state = newState();
+
+  // localStorage kann gesperrt sein, z. B. im privaten Modus.
+  let best = 0;
+  try { best = Number(localStorage.getItem(BEST_KEY)) || 0; } catch {}
+
+  function newState() {
+    return { x: SIZE / 2, y: SIZE * .75, hp: MAX_HP, time: 0, safe: 0, nextFire: .8, nextHeal: 12, fires: [], heal: null };
+  }
+  const random = (min, max) => min + Math.random() * (max - min);
+  const clamp = value => Math.max(RADIUS, Math.min(SIZE - RADIUS, value));
+  const seconds = value => value.toFixed(1).replace(".", ",") + " s";
+
+  function move(dt) {
+    let dx = 0, dy = 0;
+    for (const key of keys) { dx += DIRECTIONS[key][0]; dy += DIRECTIONS[key][1]; }
+    if (!dx && !dy && pointer) { dx = pointer.x - state.x; dy = pointer.y - state.y; }
+    const distance = Math.hypot(dx, dy);
+    if (!distance) return;
+    const step = keys.size ? SPEED * dt : Math.min(SPEED * dt, distance);
+    state.x = clamp(state.x + dx / distance * step);
+    state.y = clamp(state.y + dy / distance * step);
+  }
+
+  function update(dt) {
+    const s = state;
+    s.time += dt;
+    s.safe = Math.max(0, s.safe - dt);
+    move(dt);
+
+    if (s.time >= s.nextFire) {
+      // Jeder dritte Kreis zielt auf den Spieler, damit Stillstehen nicht hilft.
+      const aimed = Math.random() < .34;
+      s.fires.push({
+        x: aimed ? s.x : random(40, SIZE - 40), y: aimed ? s.y : random(40, SIZE - 40),
+        r: random(50, 85), age: 0, delay: Math.max(.85, 1.6 - s.time * .01),
+      });
+      s.nextFire = s.time + Math.max(.2, .85 - s.time * .011);
+    }
+    for (const fire of s.fires) {
+      fire.age += dt;
+      const hit = Math.hypot(fire.x - s.x, fire.y - s.y) < fire.r + RADIUS * .4;
+      if (fire.age >= fire.delay && hit && !s.safe) { s.hp--; s.safe = 1.2; }
+    }
+    s.fires = s.fires.filter(fire => fire.age < fire.delay + .3);
+
+    if (!s.heal && s.time >= s.nextHeal) s.heal = { x: random(40, SIZE - 40), y: random(40, SIZE - 40) };
+    if (s.heal && Math.hypot(s.heal.x - s.x, s.heal.y - s.y) < RADIUS + 12) {
+      s.hp = Math.min(MAX_HP, s.hp + 1);
+      s.heal = null;
+      s.nextHeal = s.time + 12;
+    }
+    if (s.hp <= 0) finish();
+  }
+
+  function circle(x, y, r, color) {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+  }
+
+  function draw() {
+    const s = state;
+    ctx.fillStyle = "#18231d"; ctx.fillRect(0, 0, SIZE, SIZE);
+    for (const fire of s.fires) {
+      if (fire.age >= fire.delay) { circle(fire.x, fire.y, fire.r, "#ffb35c"); continue; }
+      circle(fire.x, fire.y, fire.r, "rgb(224 82 50 / .28)");
+      circle(fire.x, fire.y, fire.r * fire.age / fire.delay, "rgb(224 82 50 / .55)");
+      ctx.strokeStyle = "#ff8a66"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(fire.x, fire.y, fire.r, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (s.heal) circle(s.heal.x, s.heal.y, 11, "#7fd0a4");
+    circle(s.x, s.y, RADIUS, s.safe ? "#ff9c92" : "#fff");
+    $("hp").textContent = "Leben: " + "♥".repeat(Math.max(0, s.hp)) + "♡".repeat(MAX_HP - Math.max(0, s.hp));
+    $("time").textContent = seconds(s.time);
+    $("best").textContent = "Bestzeit: " + seconds(best);
+  }
+
+  function frame(now) {
+    if (!running) return;
+    update(Math.min((now - lastFrame) / 1000, .05));
+    lastFrame = now;
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  function start() {
+    state = newState(); keys.clear(); pointer = null; running = true;
+    $("overlay").hidden = true;
+    lastFrame = performance.now();
+    requestAnimationFrame(frame);
+  }
+
+  function finish() {
+    running = false; pointer = null;
+    const record = state.time > best;
+    if (record) { best = state.time; try { localStorage.setItem(BEST_KEY, best); } catch {} }
+    $("result").textContent = `Wipe nach ${seconds(state.time)}.` + (record ? " Neue Bestzeit!" : "");
+    $("start").textContent = "Noch ein Pull";
+    $("overlay").hidden = false;
+    $("start").focus({ preventScroll: true });
+  }
+
+  function setPointer(event) {
+    const box = canvas.getBoundingClientRect();
+    pointer = { x: (event.clientX - box.left) / box.width * SIZE, y: (event.clientY - box.top) / box.height * SIZE };
+  }
+  addEventListener("keydown", event => {
+    if (!running || !DIRECTIONS[event.code] || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault(); keys.add(event.code);
+  });
+  addEventListener("keyup", event => keys.delete(event.code));
+  addEventListener("blur", () => { keys.clear(); pointer = null; });
+  canvas.addEventListener("pointerdown", event => { canvas.setPointerCapture(event.pointerId); setPointer(event); });
+  canvas.addEventListener("pointermove", event => { if (pointer) setPointer(event); });
+  for (const type of ["pointerup", "pointercancel"]) canvas.addEventListener(type, () => { pointer = null; });
+  $("start").addEventListener("click", start);
+  draw();
+</script>
+</body>
+</html>
